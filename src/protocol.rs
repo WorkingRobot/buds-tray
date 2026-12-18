@@ -1,0 +1,427 @@
+//! Nothing earbuds RFCOMM protocol. A frame is `55 ctrl cmd len seq payload crc`, little-endian.
+//! Requests use `0xcxxx` (get) and `0xfxxx` (set); the buds reply with bit 15 cleared and push
+//! `0xe0xx` events and unsolicited replies with seq 0.
+
+const SOF: u8 = 0x55;
+const CTRL_CRC: u16 = 0x20;
+const CTRL_HOST: u16 = 0x0160;
+
+pub mod cmd {
+    pub const GET_PROTOCOL: u16 = 0xc001;
+    pub const GET_BATTERY: u16 = 0xc007;
+    pub const GET_EXTRA: u16 = 0xc00e;
+    pub const GET_GESTURES: u16 = 0xc018;
+    pub const GET_ANC: u16 = 0xc01e;
+    pub const GET_DUAL: u16 = 0xc027;
+    pub const GET_LOW_LATENCY: u16 = 0xc041;
+    pub const GET_FIRMWARE: u16 = 0xc042;
+    pub const GET_CUSTOM_EQ: u16 = 0xc044;
+    pub const GET_ULTRA_BASS: u16 = 0xc04e;
+    pub const GET_SPATIAL: u16 = 0xc04f;
+    pub const GET_EQ: u16 = 0xc050;
+
+    pub const SET_FIND: u16 = 0xf002;
+    pub const SET_GESTURE: u16 = 0xf003;
+    pub const SET_EXTRA: u16 = 0xf004;
+    pub const SET_ANC: u16 = 0xf00f;
+    pub const SET_DUAL: u16 = 0xf01a;
+    pub const SET_EQ: u16 = 0xf01d;
+    pub const SET_LOW_LATENCY: u16 = 0xf040;
+    pub const SET_CUSTOM_EQ: u16 = 0xf041;
+    pub const SET_ULTRA_BASS: u16 = 0xf051;
+    pub const SET_SPATIAL: u16 = 0xf052;
+
+    pub const EVT_BATTERY: u16 = 0xe001;
+    pub const EVT_ANC: u16 = 0xe003;
+}
+
+pub const LEFT: u8 = 2;
+pub const RIGHT: u8 = 3;
+const CASE: u8 = 4;
+const FEATURE_IN_EAR: u8 = 1;
+const ANC_TYPE_MODE: u8 = 1;
+const BAND_LEN: usize = 13;
+
+#[derive(Debug, PartialEq)]
+pub struct Frame {
+    pub cmd: u16,
+    pub seq: u8,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode(cmd: u16, seq: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![SOF];
+    frame.extend(CTRL_HOST.to_le_bytes());
+    frame.extend(cmd.to_le_bytes());
+    frame.extend((payload.len() as u16).to_le_bytes());
+    frame.push(seq);
+    frame.extend(payload);
+    frame.extend(crc16(&frame).to_le_bytes());
+    frame
+}
+
+fn crc16(bytes: &[u8]) -> u16 {
+    bytes.iter().fold(0xffff, |crc, &b| {
+        (0..8).fold(crc ^ u16::from(b), |c, _| {
+            if c & 1 != 0 {
+                (c >> 1) ^ 0xa001
+            } else {
+                c >> 1
+            }
+        })
+    })
+}
+
+/// Reassembles frames from arbitrary stream chunks, dropping bytes that fail the CRC.
+#[derive(Default)]
+pub struct Decoder {
+    buf: Vec<u8>,
+}
+
+impl Decoder {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+}
+
+impl Iterator for Decoder {
+    type Item = Frame;
+
+    fn next(&mut self) -> Option<Frame> {
+        loop {
+            let start = self
+                .buf
+                .iter()
+                .position(|&b| b == SOF)
+                .unwrap_or(self.buf.len());
+            self.buf.drain(..start);
+            if self.buf.len() < 8 {
+                return None;
+            }
+            let ctrl = u16::from_le_bytes([self.buf[1], self.buf[2]]);
+            let body = 8 + usize::from(u16::from_le_bytes([self.buf[5], self.buf[6]]));
+            let total = body + if ctrl & CTRL_CRC != 0 { 2 } else { 0 };
+            if self.buf.len() < total {
+                return None;
+            }
+            if ctrl & CTRL_CRC != 0
+                && crc16(&self.buf[..body]).to_le_bytes() != self.buf[body..total]
+            {
+                self.buf.drain(..1);
+                continue;
+            }
+            let frame = Frame {
+                cmd: u16::from_le_bytes([self.buf[3], self.buf[4]]),
+                seq: self.buf[7],
+                payload: self.buf[8..body].to_vec(),
+            };
+            self.buf.drain(..total);
+            return Some(frame);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Level {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+/// One custom EQ filter. `kind` 0 is the bass shelf, 1 the mid peak, 2 the treble shelf.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    pub kind: u8,
+    pub gain: f32,
+    pub freq: f32,
+    pub q: f32,
+}
+
+impl Band {
+    fn decode(b: &[u8]) -> Self {
+        let f32_at =
+            |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().expect("band is 13 bytes"));
+        Self {
+            kind: b[0],
+            gain: f32_at(1),
+            freq: f32_at(5),
+            q: f32_at(9),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gesture {
+    pub device: u8,
+    pub button: u8,
+    pub gesture: u8,
+    pub op: u8,
+}
+
+/// Last known value of each setting; `None` until the buds report it, and never reported
+/// by models that lack the feature.
+#[derive(Debug, Default)]
+pub struct State {
+    pub left: Option<Level>,
+    pub right: Option<Level>,
+    pub case: Option<Level>,
+    pub anc: Option<u8>,
+    pub eq_preset: Option<u8>,
+    pub custom_eq: Vec<Band>,
+    pub spatial: Option<bool>,
+    pub ultra_bass: Option<(bool, u8)>,
+    pub low_latency: Option<bool>,
+    pub in_ear_detection: Option<bool>,
+    pub dual_connection: Option<bool>,
+    pub gestures: Vec<Gesture>,
+    pub firmware: Option<String>,
+}
+
+fn pairs(p: &[u8]) -> impl Iterator<Item = (u8, u8)> + '_ {
+    let count = p.first().map_or(0, |&n| usize::from(n));
+    p.get(1..)
+        .unwrap_or_default()
+        .chunks_exact(2)
+        .take(count)
+        .map(|c| (c[0], c[1]))
+}
+
+impl State {
+    pub fn apply(&mut self, frame: &Frame) {
+        let p = frame.payload.as_slice();
+        let flag = |on: u8| p.first().map(|&b| b == on);
+        match frame.cmd | 0x8000 {
+            cmd::GET_BATTERY | cmd::EVT_BATTERY => {
+                for (id, value) in pairs(p) {
+                    let level = Some(Level {
+                        percent: value & 0x7f,
+                        charging: value & 0x80 != 0,
+                    });
+                    match id {
+                        LEFT => self.left = level,
+                        RIGHT => self.right = level,
+                        CASE => self.case = level,
+                        _ => {}
+                    }
+                }
+            }
+            cmd::GET_ANC | cmd::EVT_ANC => {
+                if let Some(t) = p.chunks_exact(3).find(|t| t[0] == ANC_TYPE_MODE) {
+                    self.anc = Some(t[1]);
+                }
+            }
+            cmd::GET_EQ => self.eq_preset = p.first().copied(),
+            cmd::GET_CUSTOM_EQ => {
+                let count = p.first().map_or(0, |&n| usize::from(n));
+                self.custom_eq = p
+                    .get(5..)
+                    .unwrap_or_default()
+                    .chunks_exact(BAND_LEN)
+                    .take(count)
+                    .map(Band::decode)
+                    .collect();
+            }
+            cmd::GET_SPATIAL => self.spatial = flag(1),
+            cmd::GET_ULTRA_BASS => self.ultra_bass = (p.len() >= 2).then(|| (p[0] == 1, p[1])),
+            cmd::GET_LOW_LATENCY => self.low_latency = flag(1),
+            cmd::GET_EXTRA => {
+                self.in_ear_detection = pairs(p)
+                    .find(|&(f, _)| f == FEATURE_IN_EAR)
+                    .map(|(_, v)| v == 1);
+            }
+            cmd::GET_DUAL => self.dual_connection = flag(1),
+            cmd::GET_GESTURES => {
+                let count = p.first().map_or(0, |&n| usize::from(n));
+                self.gestures = p
+                    .get(1..)
+                    .unwrap_or_default()
+                    .chunks_exact(4)
+                    .take(count)
+                    .map(|g| Gesture {
+                        device: g[0],
+                        button: g[1],
+                        gesture: g[2],
+                        op: g[3],
+                    })
+                    .collect();
+            }
+            cmd::GET_FIRMWARE => self.firmware = Some(String::from_utf8_lossy(p).into_owned()),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub cmd: u16,
+    pub payload: Vec<u8>,
+}
+
+impl Request {
+    pub fn query(cmd: u16) -> Self {
+        let payload = if cmd == cmd::GET_ANC { vec![3] } else { vec![] };
+        Self { cmd, payload }
+    }
+
+    /// The getter that reads back what this set changed.
+    pub fn readback(&self) -> Option<Self> {
+        let get = match self.cmd {
+            cmd::SET_GESTURE => cmd::GET_GESTURES,
+            cmd::SET_EXTRA => cmd::GET_EXTRA,
+            cmd::SET_ANC => cmd::GET_ANC,
+            cmd::SET_DUAL => cmd::GET_DUAL,
+            cmd::SET_EQ => cmd::GET_EQ,
+            cmd::SET_LOW_LATENCY => cmd::GET_LOW_LATENCY,
+            cmd::SET_CUSTOM_EQ => cmd::GET_CUSTOM_EQ,
+            cmd::SET_ULTRA_BASS => cmd::GET_ULTRA_BASS,
+            cmd::SET_SPATIAL => cmd::GET_SPATIAL,
+            _ => return None,
+        };
+        Some(Self::query(get))
+    }
+
+    fn set(cmd: u16, payload: impl Into<Vec<u8>>) -> Self {
+        Self {
+            cmd,
+            payload: payload.into(),
+        }
+    }
+
+    pub fn anc(mode: u8) -> Self {
+        Self::set(cmd::SET_ANC, [ANC_TYPE_MODE, mode, 0])
+    }
+
+    pub fn eq_preset(preset: u8) -> Self {
+        Self::set(cmd::SET_EQ, [preset])
+    }
+
+    pub fn custom_eq(bands: &[Band]) -> Self {
+        let mut payload = vec![bands.len() as u8];
+        payload.extend(0f32.to_le_bytes());
+        for b in bands {
+            payload.push(b.kind);
+            for v in [b.gain, b.freq, b.q] {
+                payload.extend(v.to_le_bytes());
+            }
+        }
+        Self::set(cmd::SET_CUSTOM_EQ, payload)
+    }
+
+    pub fn spatial(on: bool) -> Self {
+        Self::set(cmd::SET_SPATIAL, [u8::from(on)])
+    }
+
+    pub fn ultra_bass(on: bool, level: u8) -> Self {
+        Self::set(cmd::SET_ULTRA_BASS, [u8::from(on), level])
+    }
+
+    pub fn low_latency(on: bool) -> Self {
+        Self::set(cmd::SET_LOW_LATENCY, [if on { 1 } else { 2 }])
+    }
+
+    pub fn in_ear_detection(on: bool) -> Self {
+        Self::set(cmd::SET_EXTRA, [1, FEATURE_IN_EAR, u8::from(on)])
+    }
+
+    pub fn dual_connection(on: bool) -> Self {
+        Self::set(cmd::SET_DUAL, [u8::from(on)])
+    }
+
+    pub fn gesture(g: Gesture) -> Self {
+        Self::set(cmd::SET_GESTURE, [1, g.device, g.button, g.gesture, g.op])
+    }
+
+    pub fn find(bud: u8, ring: bool) -> Self {
+        Self::set(cmd::SET_FIND, [bud, u8::from(ring)])
+    }
+}
+
+/// Getters run on connect and on each refresh, protocol version first since it activates the link.
+pub fn queries() -> impl Iterator<Item = Request> {
+    [
+        cmd::GET_PROTOCOL,
+        cmd::GET_BATTERY,
+        cmd::GET_ANC,
+        cmd::GET_EQ,
+        cmd::GET_CUSTOM_EQ,
+        cmd::GET_SPATIAL,
+        cmd::GET_ULTRA_BASS,
+        cmd::GET_LOW_LATENCY,
+        cmd::GET_EXTRA,
+        cmd::GET_DUAL,
+        cmd::GET_GESTURES,
+        cmd::GET_FIRMWARE,
+    ]
+    .into_iter()
+    .map(Request::query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        s.split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn decodes_captured_frames() {
+        let battery = hex("55 20 01 01 e0 07 00 00 03 02 5f 03 5f 04 0f 39 46");
+        let anc = hex("55 20 01 03 e0 06 00 00 01 07 00 02 01 00 48 04");
+        let mut stream = vec![0xaa];
+        stream.extend(&battery);
+        stream.extend(&anc);
+
+        let mut decoder = Decoder::default();
+        let mut state = State::default();
+        for chunk in stream.chunks(5) {
+            decoder.push(chunk);
+            decoder.by_ref().for_each(|f| state.apply(&f));
+        }
+        assert_eq!(
+            state.left,
+            Some(Level {
+                percent: 95,
+                charging: false
+            })
+        );
+        assert_eq!(
+            state.case,
+            Some(Level {
+                percent: 15,
+                charging: false
+            })
+        );
+        assert_eq!(state.anc, Some(7));
+
+        let bands = [
+            Band {
+                kind: 1,
+                gain: 0.0,
+                freq: 980.0,
+                q: 0.66,
+            },
+            Band {
+                kind: 2,
+                gain: -6.0,
+                freq: 3500.0,
+                q: 1.0,
+            },
+            Band {
+                kind: 0,
+                gain: 6.0,
+                freq: 140.0,
+                q: 0.8,
+            },
+        ];
+        let set = Request::custom_eq(&bands);
+        decoder.push(&encode(
+            set.readback().unwrap().cmd & 0x7fff,
+            1,
+            &set.payload,
+        ));
+        state.apply(&decoder.next().unwrap());
+        assert_eq!(state.custom_eq, bands);
+    }
+}

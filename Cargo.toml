@@ -1,0 +1,14 @@
+[package]
+name = "buds-tray"
+version = "0.1.0"
+edition = "2024"
+description = "KDE tray icon for Nothing and CMF earbuds"
+license = "MIT"
+repository = "https://git.collar.sh/asriel/buds-tray"
+
+[dependencies]
+anyhow = "1.0.105"
+bluer = { version = "0.17.4", features = ["bluetoothd", "rfcomm"] }
+futures-util = "0.3.34"
+ksni = "0.3.9"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
