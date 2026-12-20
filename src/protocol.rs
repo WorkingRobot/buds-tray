@@ -26,6 +26,7 @@ pub mod cmd {
     pub const SET_GESTURE: u16 = 0xf003;
     pub const SET_EXTRA: u16 = 0xf004;
     pub const SET_ANC: u16 = 0xf00f;
+    pub const SET_FIT_TEST: u16 = 0xf014;
     pub const SET_DUAL: u16 = 0xf01a;
     pub const SET_CONNECT_DEVICE: u16 = 0xf01b;
     pub const SET_CODEC: u16 = 0xf01c;
@@ -38,6 +39,7 @@ pub mod cmd {
     pub const EVT_BATTERY: u16 = 0xe001;
     pub const EVT_ANC: u16 = 0xe003;
     pub const EVT_DUAL_SWITCH: u16 = 0xe006;
+    pub const EVT_FIT: u16 = 0xe00d;
     pub const EVT_DUAL_CONNECT: u16 = 0xe00e;
 }
 
@@ -173,6 +175,13 @@ pub struct DualDevice {
     pub this_host: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    Testing,
+    /// Left and right: 0 good, 1 poor, 2 not in ear.
+    Result([u8; 2]),
+}
+
 /// Last known value of each setting; `None` until the buds report it, and never reported
 /// by models that lack the feature.
 #[derive(Debug, Default)]
@@ -190,6 +199,7 @@ pub struct State {
     pub dual_connection: Option<bool>,
     pub dual_devices: Vec<DualDevice>,
     pub ldac: Option<bool>,
+    pub fit: Option<Fit>,
     pub gestures: Vec<Gesture>,
     pub firmware: Option<String>,
 }
@@ -275,6 +285,11 @@ impl State {
             }
             cmd::GET_DUAL => self.dual_connection = flag(1),
             cmd::GET_CODEC => self.ldac = flag(CODEC_LDAC),
+            cmd::EVT_FIT => {
+                if let &[left, right] = p {
+                    self.fit = Some(Fit::Result([left, right]));
+                }
+            }
             cmd::GET_DUAL_DEVICES => {
                 let [_, page, count, rest @ ..] = p else {
                     return;
@@ -391,6 +406,10 @@ impl Request {
 
     pub fn ldac(on: bool) -> Self {
         Self::set(cmd::SET_CODEC, [if on { CODEC_LDAC } else { 0 }])
+    }
+
+    pub fn fit_test() -> Self {
+        Self::set(cmd::SET_FIT_TEST, [1])
     }
 
     pub fn connect_device(address: [u8; 6], on: bool) -> Self {
@@ -542,7 +561,7 @@ mod tests {
         );
         assert_eq!(state.anc, Some(7));
 
-        for (cmd, payload) in [(0x4029, [2].as_slice())] {
+        for (cmd, payload) in [(0x4029, [2].as_slice()), (cmd::EVT_FIT, &[0, 1])] {
             state.apply(&Frame {
                 cmd,
                 seq: 1,
@@ -550,6 +569,7 @@ mod tests {
             });
         }
         assert_eq!(state.ldac, Some(true));
+        assert_eq!(state.fit, Some(Fit::Result([0, 1])));
 
         let bands = [
             Band {

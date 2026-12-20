@@ -5,7 +5,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::icon;
 use crate::memory::{self, Memory, Seen};
 use crate::model::{ANC_MODES, Model};
-use crate::protocol::{Band, Frame, Gesture, LEFT, Level, RIGHT, Request, State};
+use crate::protocol::{Band, Fit, Frame, Gesture, LEFT, Level, RIGHT, Request, State};
 
 pub struct BudsTray {
     pub requests: UnboundedSender<Request>,
@@ -267,6 +267,20 @@ impl ksni::Tray for BudsTray {
                 action("Stop", Request::find(LEFT, false)),
             ],
         ));
+        menu.push(
+            StandardItem {
+                label: "Ear tip fit test".into(),
+                activate: Box::new(|t: &mut BudsTray| {
+                    if let Some(buds) = &mut t.buds {
+                        buds.state.fit = Some(Fit::Testing);
+                    }
+                    t.send(Request::fit_test());
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        menu.extend(state.fit.map(|fit| label(fit_label(fit))));
         menu.push(MenuItem::Separator);
         if let Some(firmware) = &state.firmware {
             menu.push(label(format!("Firmware {firmware}")));
@@ -350,6 +364,18 @@ fn band_label(band: &Band) -> &'static str {
         1 => "Mid",
         _ => "Treble",
     }
+}
+
+fn fit_label(fit: Fit) -> String {
+    let Fit::Result(sides) = fit else {
+        return "Fit: testing...".into();
+    };
+    let [left, right] = sides.map(|s| match s {
+        0 => "good",
+        1 => "poor",
+        _ => "not in ear",
+    });
+    format!("Fit: left {left}, right {right}")
 }
 
 fn gesture_label(gesture: u8) -> String {
