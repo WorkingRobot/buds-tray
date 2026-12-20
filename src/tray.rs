@@ -110,6 +110,8 @@ impl BudsTray {
 }
 
 impl ksni::Tray for BudsTray {
+    const MENU_ON_ACTIVATE: bool = true;
+
     fn id(&self) -> String {
         env!("CARGO_PKG_NAME").into()
     }
