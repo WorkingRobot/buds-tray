@@ -216,6 +216,7 @@ impl ksni::Tray for BudsTray {
                 state.dual_connection,
                 Request::dual_connection,
             ),
+            ("LDAC", state.ldac, Request::ldac),
         ];
         menu.extend(
             toggles

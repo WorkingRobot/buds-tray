@@ -14,6 +14,7 @@ pub mod cmd {
     pub const GET_ANC: u16 = 0xc01e;
     pub const GET_DUAL: u16 = 0xc027;
     pub const GET_DUAL_DEVICES: u16 = 0xc028;
+    pub const GET_CODEC: u16 = 0xc029;
     pub const GET_LOW_LATENCY: u16 = 0xc041;
     pub const GET_FIRMWARE: u16 = 0xc042;
     pub const GET_CUSTOM_EQ: u16 = 0xc044;
@@ -27,6 +28,7 @@ pub mod cmd {
     pub const SET_ANC: u16 = 0xf00f;
     pub const SET_DUAL: u16 = 0xf01a;
     pub const SET_CONNECT_DEVICE: u16 = 0xf01b;
+    pub const SET_CODEC: u16 = 0xf01c;
     pub const SET_EQ: u16 = 0xf01d;
     pub const SET_LOW_LATENCY: u16 = 0xf040;
     pub const SET_CUSTOM_EQ: u16 = 0xf041;
@@ -42,6 +44,7 @@ pub mod cmd {
 pub const LEFT: u8 = 2;
 pub const RIGHT: u8 = 3;
 const CASE: u8 = 4;
+const CODEC_LDAC: u8 = 2;
 const FEATURE_IN_EAR: u8 = 1;
 const ANC_TYPE_MODE: u8 = 1;
 const BAND_LEN: usize = 13;
@@ -186,6 +189,7 @@ pub struct State {
     pub in_ear_detection: Option<bool>,
     pub dual_connection: Option<bool>,
     pub dual_devices: Vec<DualDevice>,
+    pub ldac: Option<bool>,
     pub gestures: Vec<Gesture>,
     pub firmware: Option<String>,
 }
@@ -270,6 +274,7 @@ impl State {
                     .map(|(_, v)| v == 1);
             }
             cmd::GET_DUAL => self.dual_connection = flag(1),
+            cmd::GET_CODEC => self.ldac = flag(CODEC_LDAC),
             cmd::GET_DUAL_DEVICES => {
                 let [_, page, count, rest @ ..] = p else {
                     return;
@@ -384,6 +389,10 @@ impl Request {
         Self::set(cmd::SET_DUAL, [u8::from(on)])
     }
 
+    pub fn ldac(on: bool) -> Self {
+        Self::set(cmd::SET_CODEC, [if on { CODEC_LDAC } else { 0 }])
+    }
+
     pub fn connect_device(address: [u8; 6], on: bool) -> Self {
         let mut payload = vec![u8::from(on)];
         payload.extend(address);
@@ -426,6 +435,7 @@ pub fn queries() -> impl Iterator<Item = Request> {
         cmd::GET_EXTRA,
         cmd::GET_DUAL,
         cmd::GET_DUAL_DEVICES,
+        cmd::GET_CODEC,
         cmd::GET_GESTURES,
         cmd::GET_FIRMWARE,
     ]
@@ -531,6 +541,15 @@ mod tests {
             })
         );
         assert_eq!(state.anc, Some(7));
+
+        for (cmd, payload) in [(0x4029, [2].as_slice())] {
+            state.apply(&Frame {
+                cmd,
+                seq: 1,
+                payload: payload.to_vec(),
+            });
+        }
+        assert_eq!(state.ldac, Some(true));
 
         let bands = [
             Band {
