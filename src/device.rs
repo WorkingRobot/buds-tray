@@ -56,7 +56,8 @@ async fn session_with(
         "connected to {name} ({})",
         model.map_or("unknown model", |m| m.name)
     );
-    tray.update(|t| t.connected(name, model)).await;
+    let address = device.address().to_string();
+    tray.update(|t| t.connected(address, name, model)).await;
     while requests.try_recv().is_ok() {}
     tokio::select! {
         result = serve(stream, tray, requests) => result,

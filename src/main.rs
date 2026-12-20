@@ -1,5 +1,6 @@
 mod device;
 mod icon;
+mod memory;
 mod model;
 mod protocol;
 mod tray;
@@ -13,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
     let tray = tray::BudsTray {
         requests,
         buds: None,
+        memory: memory::load(),
     }
     .spawn()
     .await?;

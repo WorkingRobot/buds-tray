@@ -3,12 +3,14 @@ use ksni::{Icon, MenuItem, Status, ToolTip};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::icon;
+use crate::memory::{self, Memory, Seen};
 use crate::model::{ANC_MODES, Model};
 use crate::protocol::{Band, Frame, Gesture, LEFT, Level, RIGHT, Request, State};
 
 pub struct BudsTray {
     pub requests: UnboundedSender<Request>,
     pub buds: Option<Buds>,
+    pub memory: Memory,
 }
 
 pub struct Buds {
@@ -18,7 +20,20 @@ pub struct Buds {
 }
 
 impl BudsTray {
-    pub fn connected(&mut self, name: String, model: Option<&'static Model>) {
+    pub fn connected(&mut self, address: String, name: String, model: Option<&'static Model>) {
+        let levels = self
+            .memory
+            .iter()
+            .position(|(a, _)| *a == address)
+            .map_or([None; 3], |i| self.memory.remove(i).1.levels);
+        self.memory.push((
+            address,
+            Seen {
+                name: name.clone(),
+                levels,
+            },
+        ));
+        memory::save(&self.memory);
         self.buds = Some(Buds {
             name,
             model,
@@ -31,21 +46,62 @@ impl BudsTray {
     }
 
     pub fn apply(&mut self, frame: &Frame) {
-        if let Some(buds) = &mut self.buds {
-            buds.state.apply(frame);
+        let (Some(buds), Some((_, seen))) = (&mut self.buds, self.memory.last_mut()) else {
+            return;
+        };
+        buds.state.apply(frame);
+        let state = &buds.state;
+        let live = [state.left, state.right, state.case];
+        let merged = [0, 1, 2].map(|i| {
+            live[i]
+                .map(|l| Level {
+                    charging: false,
+                    ..l
+                })
+                .or(seen.levels[i])
+        });
+        if merged != seen.levels {
+            seen.levels = merged;
+            memory::save(&self.memory);
         }
+    }
+
+    /// Left, right and case, each with whether it is live rather than last seen.
+    fn levels(&self) -> [Option<(Level, bool)>; 3] {
+        let live = self
+            .buds
+            .as_ref()
+            .map_or([None; 3], |b| [b.state.left, b.state.right, b.state.case]);
+        let seen = self.memory.last().map_or([None; 3], |(_, s)| s.levels);
+        [0, 1, 2].map(|i| live[i].map(|l| (l, true)).or(seen[i].map(|l| (l, false))))
     }
 
     /// Left and right, plus the case once it has reported; `None` until either bud has.
     fn battery_levels(&self) -> Option<Vec<Option<Level>>> {
-        let state = &self.buds.as_ref()?.state;
-        state.left.or(state.right)?;
+        let [left, right, case] = self.levels().map(|l| l.map(|(l, _)| l));
+        left.or(right)?;
         Some(
-            [Some(state.left), Some(state.right), state.case.map(Some)]
+            [Some(left), Some(right), case.map(Some)]
                 .into_iter()
                 .flatten()
                 .collect(),
         )
+    }
+
+    fn battery_rows(&self) -> Vec<String> {
+        ["Left", "Right", "Case"]
+            .into_iter()
+            .zip(self.levels())
+            .filter_map(|(name, level)| {
+                let (l, live) = level?;
+                Some(format!(
+                    "{name} {}%{}{}",
+                    l.percent,
+                    if l.charging { ", charging" } else { "" },
+                    if live { "" } else { " (last seen)" }
+                ))
+            })
+            .collect()
     }
 
     fn send(&self, request: Request) {
@@ -86,29 +142,31 @@ impl ksni::Tray for BudsTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
-        let Some(buds) = &self.buds else {
-            return ToolTip {
-                title: "No buds connected".into(),
-                ..Default::default()
-            };
+        let title = match (&self.buds, self.memory.last()) {
+            (Some(buds), _) => buds.name.clone(),
+            (None, Some((_, seen))) => format!("{} (disconnected)", seen.name),
+            (None, None) => "No buds connected".into(),
         };
         ToolTip {
-            title: buds.name.clone(),
-            description: battery_rows(&buds.state).join("\n"),
+            title,
+            description: self.battery_rows().join("\n"),
             ..Default::default()
         }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let Some(buds) = &self.buds else {
-            return vec![label("No buds connected"), quit()];
+            let mut menu = vec![label("No buds connected")];
+            menu.extend(self.battery_rows().into_iter().map(label));
+            menu.push(quit());
+            return menu;
         };
         let state = &buds.state;
         let mut menu =
             vec![label(buds.model.map_or(buds.name.clone(), |m| {
                 format!("{} ({})", buds.name, m.name)
             }))];
-        menu.extend(battery_rows(state).into_iter().map(label));
+        menu.extend(self.battery_rows().into_iter().map(label));
 
         if let Some(anc) = state.anc {
             let modes: Vec<u8> = buds
@@ -186,26 +244,6 @@ impl ksni::Tray for BudsTray {
         menu.push(quit());
         menu
     }
-}
-
-fn battery_rows(state: &State) -> Vec<String> {
-    let row = |name: &str, level: Option<Level>| {
-        level.map(|l| {
-            format!(
-                "{name} {}%{}",
-                l.percent,
-                if l.charging { ", charging" } else { "" }
-            )
-        })
-    };
-    [
-        row("Left", state.left),
-        row("Right", state.right),
-        row("Case", state.case),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
 }
 
 fn equalizer(buds: &Buds) -> Option<MenuItem<BudsTray>> {
