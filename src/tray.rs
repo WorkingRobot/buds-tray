@@ -221,6 +221,32 @@ impl ksni::Tray for BudsTray {
                 .into_iter()
                 .filter_map(|(name, on, set)| Some(toggle(name, on?, set))),
         );
+        if state.dual_connection == Some(true) && !state.dual_devices.is_empty() {
+            menu.push(submenu(
+                "Devices",
+                state
+                    .dual_devices
+                    .iter()
+                    .map(|d| {
+                        let (address, on) = (d.address, d.connected);
+                        CheckmarkItem {
+                            label: if d.this_host {
+                                format!("{} (this device)", d.name)
+                            } else {
+                                d.name.clone()
+                            },
+                            checked: on,
+                            enabled: !d.this_host,
+                            activate: Box::new(move |t: &mut BudsTray| {
+                                t.send(Request::connect_device(address, !on))
+                            }),
+                            ..Default::default()
+                        }
+                        .into()
+                    })
+                    .collect(),
+            ));
+        }
         if !state.gestures.is_empty() {
             menu.push(submenu(
                 "Gestures",

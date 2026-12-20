@@ -150,6 +150,7 @@ async fn serve(
                 if frames.iter().any(|f| in_flight.is_some_and(|(s, _)| s == f.seq)) {
                     in_flight = None;
                 }
+                queue.extend(frames.iter().filter_map(Request::after));
                 tray.update(move |t| frames.iter().for_each(|f| t.apply(f))).await;
             }
             Some(request) = requests.recv() => queue.push_back(request),

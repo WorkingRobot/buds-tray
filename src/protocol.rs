@@ -13,6 +13,7 @@ pub mod cmd {
     pub const GET_GESTURES: u16 = 0xc018;
     pub const GET_ANC: u16 = 0xc01e;
     pub const GET_DUAL: u16 = 0xc027;
+    pub const GET_DUAL_DEVICES: u16 = 0xc028;
     pub const GET_LOW_LATENCY: u16 = 0xc041;
     pub const GET_FIRMWARE: u16 = 0xc042;
     pub const GET_CUSTOM_EQ: u16 = 0xc044;
@@ -25,6 +26,7 @@ pub mod cmd {
     pub const SET_EXTRA: u16 = 0xf004;
     pub const SET_ANC: u16 = 0xf00f;
     pub const SET_DUAL: u16 = 0xf01a;
+    pub const SET_CONNECT_DEVICE: u16 = 0xf01b;
     pub const SET_EQ: u16 = 0xf01d;
     pub const SET_LOW_LATENCY: u16 = 0xf040;
     pub const SET_CUSTOM_EQ: u16 = 0xf041;
@@ -33,6 +35,8 @@ pub mod cmd {
 
     pub const EVT_BATTERY: u16 = 0xe001;
     pub const EVT_ANC: u16 = 0xe003;
+    pub const EVT_DUAL_SWITCH: u16 = 0xe006;
+    pub const EVT_DUAL_CONNECT: u16 = 0xe00e;
 }
 
 pub const LEFT: u8 = 2;
@@ -157,6 +161,15 @@ pub struct Gesture {
     pub op: u8,
 }
 
+/// A host the buds are paired with. `address` is in wire order, reversed from the usual notation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DualDevice {
+    pub address: [u8; 6],
+    pub name: String,
+    pub connected: bool,
+    pub this_host: bool,
+}
+
 /// Last known value of each setting; `None` until the buds report it, and never reported
 /// by models that lack the feature.
 #[derive(Debug, Default)]
@@ -172,6 +185,7 @@ pub struct State {
     pub low_latency: Option<bool>,
     pub in_ear_detection: Option<bool>,
     pub dual_connection: Option<bool>,
+    pub dual_devices: Vec<DualDevice>,
     pub gestures: Vec<Gesture>,
     pub firmware: Option<String>,
 }
@@ -183,6 +197,32 @@ fn pairs(p: &[u8]) -> impl Iterator<Item = (u8, u8)> + '_ {
         .chunks_exact(2)
         .take(count)
         .map(|c| (c[0], c[1]))
+}
+
+fn dual_devices(mut p: &[u8], count: u8) -> Vec<DualDevice> {
+    let mut devices = Vec::new();
+    for _ in 0..count {
+        let Some((&[flags, a0, a1, a2, a3, a4, a5, len], tail)) = p.split_first_chunk() else {
+            break;
+        };
+        let truncated = len & 0x80 != 0;
+        let n = if truncated { 31 } else { usize::from(len) };
+        let Some((name, tail)) = tail.split_at_checked(n) else {
+            break;
+        };
+        let mut name = String::from_utf8_lossy(name).into_owned();
+        if truncated {
+            name.push_str("...");
+        }
+        devices.push(DualDevice {
+            address: [a0, a1, a2, a3, a4, a5],
+            name,
+            connected: flags & 0xf == 1,
+            this_host: flags >> 4 == 1,
+        });
+        p = tail;
+    }
+    devices
 }
 
 impl State {
@@ -230,6 +270,18 @@ impl State {
                     .map(|(_, v)| v == 1);
             }
             cmd::GET_DUAL => self.dual_connection = flag(1),
+            cmd::GET_DUAL_DEVICES => {
+                let [_, page, count, rest @ ..] = p else {
+                    return;
+                };
+                let found = dual_devices(rest, *count);
+                if *page == 0 {
+                    self.dual_devices.clear();
+                }
+                self.dual_devices
+                    .retain(|d| found.iter().all(|f| f.address != d.address));
+                self.dual_devices.extend(found);
+            }
             cmd::GET_GESTURES => {
                 let count = p.first().map_or(0, |&n| usize::from(n));
                 self.gestures = p
@@ -259,7 +311,11 @@ pub struct Request {
 
 impl Request {
     pub fn query(cmd: u16) -> Self {
-        let payload = if cmd == cmd::GET_ANC { vec![3] } else { vec![] };
+        let payload = match cmd {
+            cmd::GET_ANC => vec![3],
+            cmd::GET_DUAL_DEVICES => vec![0],
+            _ => vec![],
+        };
         Self { cmd, payload }
     }
 
@@ -270,6 +326,7 @@ impl Request {
             cmd::SET_EXTRA => cmd::GET_EXTRA,
             cmd::SET_ANC => cmd::GET_ANC,
             cmd::SET_DUAL => cmd::GET_DUAL,
+            cmd::SET_CONNECT_DEVICE => cmd::GET_DUAL_DEVICES,
             cmd::SET_EQ => cmd::GET_EQ,
             cmd::SET_LOW_LATENCY => cmd::GET_LOW_LATENCY,
             cmd::SET_CUSTOM_EQ => cmd::GET_CUSTOM_EQ,
@@ -327,6 +384,25 @@ impl Request {
         Self::set(cmd::SET_DUAL, [u8::from(on)])
     }
 
+    pub fn connect_device(address: [u8; 6], on: bool) -> Self {
+        let mut payload = vec![u8::from(on)];
+        payload.extend(address);
+        Self::set(cmd::SET_CONNECT_DEVICE, payload)
+    }
+
+    /// The request that continues or restarts the device list after this frame.
+    pub fn after(frame: &Frame) -> Option<Self> {
+        match (frame.cmd | 0x8000, frame.payload.as_slice()) {
+            (cmd::GET_DUAL_DEVICES, &[total, page, ..]) if page + 1 < total => {
+                Some(Self::set(cmd::GET_DUAL_DEVICES, [page + 1]))
+            }
+            (cmd::EVT_DUAL_CONNECT | cmd::EVT_DUAL_SWITCH, _) => {
+                Some(Self::query(cmd::GET_DUAL_DEVICES))
+            }
+            _ => None,
+        }
+    }
+
     pub fn gesture(g: Gesture) -> Self {
         Self::set(cmd::SET_GESTURE, [1, g.device, g.button, g.gesture, g.op])
     }
@@ -349,6 +425,7 @@ pub fn queries() -> impl Iterator<Item = Request> {
         cmd::GET_LOW_LATENCY,
         cmd::GET_EXTRA,
         cmd::GET_DUAL,
+        cmd::GET_DUAL_DEVICES,
         cmd::GET_GESTURES,
         cmd::GET_FIRMWARE,
     ]
@@ -379,6 +456,50 @@ mod tests {
         assert_eq!(state.left, None);
         assert_eq!(state.case, None);
         assert_eq!(state.right.map(|l| l.percent), Some(80));
+    }
+
+    #[test]
+    fn decodes_dual_device_list() {
+        let pages = [
+            "03 00 01 11 ee 71 89 1e e9 5c 06 63 61 6e 74 6f 72",
+            "03 01 01 00 19 be 50 2b d5 e8 08 50 69 78 65 6c 20 38 61",
+            "03 02 01 00 ec e4 08 56 9e 84 07 66 6f 75 72 69 65 72",
+        ];
+        let mut state = State::default();
+        let mut next = Vec::new();
+        for page in pages {
+            let frame = Frame {
+                cmd: 0x4028,
+                seq: 1,
+                payload: hex(page),
+            };
+            state.apply(&frame);
+            next.extend(Request::after(&frame).map(|r| r.payload));
+        }
+        assert_eq!(next, [[1], [2]]);
+        assert_eq!(
+            state
+                .dual_devices
+                .iter()
+                .map(|d| (&*d.name, d.connected, d.this_host))
+                .collect::<Vec<_>>(),
+            [
+                ("cantor", true, true),
+                ("Pixel 8a", false, false),
+                ("fourier", false, false)
+            ]
+        );
+        assert_eq!(
+            state.dual_devices[1].address,
+            [0x19, 0xbe, 0x50, 0x2b, 0xd5, 0xe8]
+        );
+
+        let event = Frame {
+            cmd: cmd::EVT_DUAL_CONNECT,
+            seq: 0,
+            payload: hex("00 19 be 50 2b d5 e8 01"),
+        };
+        assert_eq!(Request::after(&event).unwrap().cmd, cmd::GET_DUAL_DEVICES);
     }
 
     #[test]
