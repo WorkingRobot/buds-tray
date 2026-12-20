@@ -35,6 +35,7 @@ pub mod cmd {
     pub const SET_CUSTOM_EQ: u16 = 0xf041;
     pub const SET_ULTRA_BASS: u16 = 0xf051;
     pub const SET_SPATIAL: u16 = 0xf052;
+    pub const SET_FIT_MODE: u16 = 0xf05d;
 
     pub const EVT_BATTERY: u16 = 0xe001;
     pub const EVT_ANC: u16 = 0xe003;
@@ -290,6 +291,7 @@ impl State {
                     self.fit = Some(Fit::Result([left, right]));
                 }
             }
+            cmd::SET_FIT_TEST if p == [1] => self.fit = None,
             cmd::GET_DUAL_DEVICES => {
                 let [_, page, count, rest @ ..] = p else {
                     return;
@@ -409,7 +411,7 @@ impl Request {
     }
 
     pub fn fit_test() -> Self {
-        Self::set(cmd::SET_FIT_TEST, [1])
+        Self::set(cmd::SET_FIT_MODE, [1])
     }
 
     pub fn connect_device(address: [u8; 6], on: bool) -> Self {
@@ -418,7 +420,7 @@ impl Request {
         Self::set(cmd::SET_CONNECT_DEVICE, payload)
     }
 
-    /// The request that continues or restarts the device list after this frame.
+    /// The request that continues the device list or the fit test after this frame.
     pub fn after(frame: &Frame) -> Option<Self> {
         match (frame.cmd | 0x8000, frame.payload.as_slice()) {
             (cmd::GET_DUAL_DEVICES, &[total, page, ..]) if page + 1 < total => {
@@ -427,6 +429,9 @@ impl Request {
             (cmd::EVT_DUAL_CONNECT | cmd::EVT_DUAL_SWITCH, _) => {
                 Some(Self::query(cmd::GET_DUAL_DEVICES))
             }
+            (cmd::SET_FIT_MODE, [1]) => Some(Self::set(cmd::SET_FIT_TEST, [1])),
+            // A refused start acks 1; otherwise the result ends the test.
+            (cmd::SET_FIT_TEST, [1]) | (cmd::EVT_FIT, _) => Some(Self::set(cmd::SET_FIT_MODE, [0])),
             _ => None,
         }
     }
