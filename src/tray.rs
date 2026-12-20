@@ -165,9 +165,10 @@ impl ksni::Tray for BudsTray {
         };
         let state = &buds.state;
         let mut menu =
-            vec![label(buds.model.map_or(buds.name.clone(), |m| {
-                format!("{} ({})", buds.name, m.name)
-            }))];
+            vec![label(match buds.model {
+                Some(m) if m.name != buds.name => format!("{} ({})", buds.name, m.name),
+                _ => buds.name.clone(),
+            })];
         menu.extend(self.battery_rows().into_iter().map(label));
 
         if let Some(anc) = state.anc {
