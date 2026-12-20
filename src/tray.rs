@@ -104,7 +104,11 @@ impl ksni::Tray for BudsTray {
             return vec![label("No buds connected"), quit()];
         };
         let state = &buds.state;
-        let mut menu: Vec<MenuItem<Self>> = battery_rows(state).into_iter().map(label).collect();
+        let mut menu =
+            vec![label(buds.model.map_or(buds.name.clone(), |m| {
+                format!("{} ({})", buds.name, m.name)
+            }))];
+        menu.extend(battery_rows(state).into_iter().map(label));
 
         if let Some(anc) = state.anc {
             let modes: Vec<u8> = buds

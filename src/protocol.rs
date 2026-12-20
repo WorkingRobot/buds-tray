@@ -191,7 +191,8 @@ impl State {
         let flag = |on: u8| p.first().map(|&b| b == on);
         match frame.cmd | 0x8000 {
             cmd::GET_BATTERY | cmd::EVT_BATTERY => {
-                for (id, value) in pairs(p) {
+                (self.left, self.right, self.case) = (None, None, None);
+                for (id, value) in pairs(p).filter(|&(_, v)| v & 0x7f <= 100) {
                     let level = Some(Level {
                         percent: value & 0x7f,
                         charging: value & 0x80 != 0,
@@ -363,6 +364,21 @@ mod tests {
         s.split_whitespace()
             .map(|b| u8::from_str_radix(b, 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn battery_report_drops_absent_buds() {
+        let mut state = State::default();
+        for payload in [&[3, 2, 0x5f, 3, 0x50, 4, 0x0f][..], &[1, 3, 0x50]] {
+            state.apply(&Frame {
+                cmd: cmd::EVT_BATTERY,
+                seq: 0,
+                payload: payload.to_vec(),
+            });
+        }
+        assert_eq!(state.left, None);
+        assert_eq!(state.case, None);
+        assert_eq!(state.right.map(|l| l.percent), Some(80));
     }
 
     #[test]

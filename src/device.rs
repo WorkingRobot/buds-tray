@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bluer::rfcomm::{Profile, ProfileHandle, Role, Stream};
-use bluer::{Adapter, Device, Session, Uuid};
+use bluer::{Adapter, Device, DeviceEvent, DeviceProperty, Session, Uuid};
 use futures_util::StreamExt;
 use ksni::Handle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,38 +33,63 @@ pub async fn run(tray: Handle<BudsTray>, mut requests: UnboundedReceiver<Request
         })
         .await?;
     loop {
-        if let Some(device) = find_buds(&adapter).await? {
-            match connect(&device, &mut ntapp).await {
-                Ok(stream) => {
-                    let model = device.name().await?.as_deref().and_then(model::find);
-                    let name = device.alias().await?;
-                    eprintln!(
-                        "connected to {name} ({})",
-                        model.map_or("unknown model", |m| m.name)
-                    );
-                    tray.update(|t| t.connected(name, model)).await;
-                    while requests.try_recv().is_ok() {}
-                    if let Err(e) = serve(stream, &tray, &mut requests).await {
-                        eprintln!("{}: {e:#}", device.address());
-                    }
-                    tray.update(BudsTray::disconnected).await;
-                }
-                Err(e) => eprintln!("{}: {e:#}", device.address()),
+        if let Some(device) = find_buds(&adapter).await {
+            if let Err(e) = session_with(&device, &mut ntapp, &tray, &mut requests).await {
+                eprintln!("{}: {e:#}", device.address());
             }
+            tray.update(BudsTray::disconnected).await;
         }
         sleep(RETRY).await;
     }
 }
 
-async fn find_buds(adapter: &Adapter) -> Result<Option<Device>> {
-    for addr in adapter.device_addresses().await? {
-        let device = adapter.device(addr)?;
-        if device.is_connected().await? && device.uuids().await?.is_some_and(|u| u.contains(&NTAPP))
-        {
-            return Ok(Some(device));
+async fn session_with(
+    device: &Device,
+    ntapp: &mut ProfileHandle,
+    tray: &Handle<BudsTray>,
+    requests: &mut UnboundedReceiver<Request>,
+) -> Result<()> {
+    let stream = connect(device, ntapp).await?;
+    let model = device.name().await?.as_deref().and_then(model::find);
+    let name = device.alias().await?;
+    eprintln!(
+        "connected to {name} ({})",
+        model.map_or("unknown model", |m| m.name)
+    );
+    tray.update(|t| t.connected(name, model)).await;
+    while requests.try_recv().is_ok() {}
+    tokio::select! {
+        result = serve(stream, tray, requests) => result,
+        result = disconnected(device) => result,
+    }
+}
+
+async fn disconnected(device: &Device) -> Result<()> {
+    let mut events = device.events().await?;
+    while let Some(event) = events.next().await {
+        if let DeviceEvent::PropertyChanged(DeviceProperty::Connected(false)) = event {
+            bail!("device disconnected");
         }
     }
-    Ok(None)
+    bail!("device removed")
+}
+
+async fn find_buds(adapter: &Adapter) -> Option<Device> {
+    for addr in adapter.device_addresses().await.ok()? {
+        let Ok(device) = adapter.device(addr) else {
+            continue;
+        };
+        let is_buds = async {
+            Ok::<_, bluer::Error>(
+                device.is_connected().await?
+                    && device.uuids().await?.is_some_and(|u| u.contains(&NTAPP)),
+            )
+        };
+        if is_buds.await == Ok(true) {
+            return Some(device);
+        }
+    }
+    None
 }
 
 /// BlueZ finds the channel through SDP and hands the socket to `profile`; `connect_profile`
