@@ -1,0 +1,20 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Asriel Camora"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "Battery and controls for Nothing and CMF earbuds",
+        "EnabledByDefault": true,
+        "Icon": "audio-headphones",
+        "Id": "dev.camora.budstray",
+        "License": "MIT",
+        "Name": "Earbuds"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Hardware",
+    "KPackageStructure": "Plasma/Applet"
+}

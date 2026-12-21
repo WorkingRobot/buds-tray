@@ -101,6 +101,7 @@ dependencies = [
  "futures-util",
  "ksni",
  "tokio",
+ "zbus",
 ]
 
 [[package]]

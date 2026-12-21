@@ -8,9 +8,12 @@ const CTRL_HOST: u16 = 0x0160;
 
 pub mod cmd {
     pub const GET_PROTOCOL: u16 = 0xc001;
+    pub const GET_BUD_INFO: u16 = 0xc006;
     pub const GET_BATTERY: u16 = 0xc007;
+    pub const GET_STATUS: u16 = 0xc00a;
     pub const GET_EXTRA: u16 = 0xc00e;
     pub const GET_GESTURES: u16 = 0xc018;
+    pub const GET_MODEL_ID: u16 = 0xc01c;
     pub const GET_ANC: u16 = 0xc01e;
     pub const GET_DUAL: u16 = 0xc027;
     pub const GET_DUAL_DEVICES: u16 = 0xc028;
@@ -38,6 +41,7 @@ pub mod cmd {
     pub const SET_FIT_MODE: u16 = 0xf05d;
 
     pub const EVT_BATTERY: u16 = 0xe001;
+    pub const EVT_STATUS: u16 = 0xe002;
     pub const EVT_ANC: u16 = 0xe003;
     pub const EVT_DUAL_SWITCH: u16 = 0xe006;
     pub const EVT_FIT: u16 = 0xe00d;
@@ -199,10 +203,67 @@ pub struct State {
     pub in_ear_detection: Option<bool>,
     pub dual_connection: Option<bool>,
     pub dual_devices: Vec<DualDevice>,
+    dual_pages: Vec<DualDevice>,
+    dual_next_page: u8,
     pub ldac: Option<bool>,
     pub fit: Option<Fit>,
     pub gestures: Vec<Gesture>,
     pub firmware: Option<String>,
+    /// Per-bud flags by device id: left, right, case.
+    pub status: [Option<u8>; 3],
+    pub bud_firmware: [Option<String>; 2],
+    pub serials: [Option<String>; 2],
+    pub model_id: Option<u16>,
+}
+
+const STATUS_IN_CASE: u8 = 0x01;
+const STATUS_IN_EAR: u8 = 0x04;
+const STATUS_CONNECTED: u8 = 0x80;
+const INFO_FIRMWARE: u8 = 2;
+const INFO_SERIAL: u8 = 4;
+
+impl State {
+    /// "ear", "case", "out" (connected, neither), "gone" (not connected), or "" (not reported).
+    fn set_status(&mut self, id: u8, flags: u8) {
+        if let Some(slot) = id
+            .checked_sub(LEFT)
+            .and_then(|i| self.status.get_mut(usize::from(i)))
+        {
+            *slot = Some(flags);
+        }
+    }
+
+    pub fn bud_state(&self, id: u8) -> &'static str {
+        let Some(flags) = id
+            .checked_sub(LEFT)
+            .and_then(|i| self.status.get(usize::from(i)))
+        else {
+            return "";
+        };
+        match flags {
+            None => "",
+            Some(f) if f & STATUS_IN_CASE != 0 => "case",
+            Some(f) if f & STATUS_CONNECTED == 0 => "gone",
+            Some(f) if f & STATUS_IN_EAR != 0 => "ear",
+            Some(_) => "out",
+        }
+    }
+}
+
+/// `bud,field,value` lines after a count byte.
+fn bud_info(p: &[u8]) -> impl Iterator<Item = (u8, u8, String)> + '_ {
+    String::from_utf8_lossy(p.get(1..).unwrap_or_default())
+        .split(['\n', '\r', '\0'])
+        .filter_map(|line| {
+            let mut f = line.splitn(3, ',');
+            Some((
+                f.next()?.trim().parse().ok()?,
+                f.next()?.trim().parse().ok()?,
+                f.next()?.trim().into(),
+            ))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 fn pairs(p: &[u8]) -> impl Iterator<Item = (u8, u8)> + '_ {
@@ -260,6 +321,38 @@ impl State {
                     }
                 }
             }
+            cmd::GET_STATUS | cmd::EVT_STATUS => {
+                self.status = [None; 3];
+                let entries: Vec<_> = pairs(p).filter(|&(id, _)| id != 0).collect();
+                let buds: Vec<_> = entries.iter().filter(|&&(id, _)| id == LEFT || id == RIGHT).collect();
+                for &(id, flags) in &entries {
+                    self.set_status(id, flags);
+                }
+                // While the right bud is primary, location bits trail the ids but still list left
+                // first; the connected bit stays with the id.
+                if let [&(_, first), &(_, second)] = buds[..] {
+                    for (side, location) in [(LEFT, first), (RIGHT, second)] {
+                        let connected = buds
+                            .iter()
+                            .find(|&&&(id, _)| id == side)
+                            .map_or(0, |&&(_, f)| f & STATUS_CONNECTED);
+                        self.set_status(side, location & !STATUS_CONNECTED | connected);
+                    }
+                }
+            }
+            cmd::GET_BUD_INFO => {
+                for (id, field, value) in bud_info(p) {
+                    let Some(i) = id.checked_sub(LEFT).map(usize::from).filter(|&i| i < 2) else {
+                        continue;
+                    };
+                    match field {
+                        INFO_FIRMWARE => self.bud_firmware[i] = Some(value),
+                        INFO_SERIAL => self.serials[i] = Some(value),
+                        _ => {}
+                    }
+                }
+            }
+            cmd::GET_MODEL_ID => self.model_id = p.first_chunk().map(|&b| u16::from_le_bytes(b)),
             cmd::GET_ANC | cmd::EVT_ANC => {
                 if let Some(t) = p.chunks_exact(3).find(|t| t[0] == ANC_TYPE_MODE) {
                     self.anc = Some(t[1]);
@@ -293,16 +386,22 @@ impl State {
             }
             cmd::SET_FIT_TEST if p == [1] => self.fit = None,
             cmd::GET_DUAL_DEVICES => {
-                let [_, page, count, rest @ ..] = p else {
+                let [total, page, count, rest @ ..] = p else {
                     return;
                 };
-                let found = dual_devices(rest, *count);
                 if *page == 0 {
-                    self.dual_devices.clear();
+                    self.dual_pages.clear();
+                    self.dual_next_page = 0;
                 }
-                self.dual_devices
-                    .retain(|d| found.iter().all(|f| f.address != d.address));
-                self.dual_devices.extend(found);
+                // Overlapping refreshes interleave their pages; keep only one in-order run.
+                if *page != self.dual_next_page {
+                    return;
+                }
+                self.dual_next_page += 1;
+                self.dual_pages.extend(dual_devices(rest, *count));
+                if *page >= total.saturating_sub(1) {
+                    self.dual_devices = std::mem::take(&mut self.dual_pages);
+                }
             }
             cmd::GET_GESTURES => {
                 let count = p.first().map_or(0, |&n| usize::from(n));
@@ -423,9 +522,13 @@ impl Request {
     /// The request that continues the device list or the fit test after this frame.
     pub fn after(frame: &Frame) -> Option<Self> {
         match (frame.cmd | 0x8000, frame.payload.as_slice()) {
-            (cmd::GET_DUAL_DEVICES, &[total, page, ..]) if page + 1 < total => {
+            (cmd::GET_DUAL_DEVICES, &[total, page, ..]) if page < total.saturating_sub(1) => {
                 Some(Self::set(cmd::GET_DUAL_DEVICES, [page + 1]))
             }
+            // Status events miss buds going back in, but an ANC or battery event follows each change.
+            (cmd::EVT_BATTERY | cmd::EVT_STATUS | cmd::EVT_ANC, _) => Some(Self::query(cmd::GET_STATUS)),
+            // The case level only arrives while a bud is docked, so catch it on every status change.
+            (cmd::GET_STATUS, _) => Some(Self::query(cmd::GET_BATTERY)),
             (cmd::EVT_DUAL_CONNECT | cmd::EVT_DUAL_SWITCH, _) => {
                 Some(Self::query(cmd::GET_DUAL_DEVICES))
             }
@@ -450,6 +553,9 @@ pub fn queries() -> impl Iterator<Item = Request> {
     [
         cmd::GET_PROTOCOL,
         cmd::GET_BATTERY,
+        cmd::GET_STATUS,
+        cmd::GET_BUD_INFO,
+        cmd::GET_MODEL_ID,
         cmd::GET_ANC,
         cmd::GET_EQ,
         cmd::GET_CUSTOM_EQ,
@@ -493,6 +599,58 @@ mod tests {
     }
 
     #[test]
+    fn decodes_bud_status() {
+        let mut state = State::default();
+        let apply = |state: &mut State, cmd, payload: &str| {
+            state.apply(&Frame {
+                cmd,
+                seq: 0,
+                payload: hex(payload),
+            })
+        };
+        apply(&mut state, 0x400a, "03 03 84 02 84 00 00");
+        assert_eq!(state.bud_state(LEFT), "ear");
+        assert_eq!(state.bud_state(RIGHT), "ear");
+        assert_eq!(state.bud_state(CASE), "");
+        apply(&mut state, cmd::EVT_STATUS, "03 03 85 02 04 04 84");
+        assert_eq!(state.bud_state(LEFT), "case");
+        assert_eq!(state.bud_state(RIGHT), "ear");
+        assert_eq!(state.bud_state(CASE), "ear");
+        apply(&mut state, cmd::GET_STATUS, "03 03 81 02 82 04 01");
+        assert_eq!(state.bud_state(LEFT), "case");
+        assert_eq!(state.bud_state(RIGHT), "out");
+        apply(&mut state, cmd::GET_STATUS, "03 03 81 02 04 04 01");
+        assert_eq!(state.status[0], Some(0x01));
+        assert_eq!(state.bud_state(RIGHT), "ear");
+        apply(&mut state, cmd::EVT_STATUS, "01 02 80");
+        assert_eq!(state.bud_state(LEFT), "out");
+        assert_eq!(state.bud_state(RIGHT), "");
+    }
+
+    #[test]
+    fn decodes_bud_info_and_model_id() {
+        let mut state = State::default();
+        let mut payload = vec![4];
+        payload.extend(b"2,2,1.0.1.54\n3,2,1.0.1.55\n2,4,SN-L\n3,4,SN-R");
+        state.apply(&Frame {
+            cmd: 0x4006,
+            seq: 0,
+            payload,
+        });
+        assert_eq!(
+            state.bud_firmware,
+            [Some("1.0.1.54".into()), Some("1.0.1.55".into())]
+        );
+        assert_eq!(state.serials, [Some("SN-L".into()), Some("SN-R".into())]);
+        state.apply(&Frame {
+            cmd: 0x401c,
+            seq: 0,
+            payload: hex("84 b1"),
+        });
+        assert_eq!(state.model_id, Some(0xb184));
+    }
+
+    #[test]
     fn decodes_dual_device_list() {
         let pages = [
             "03 00 01 11 ee 71 89 1e e9 5c 06 63 61 6e 74 6f 72",
@@ -501,7 +659,7 @@ mod tests {
         ];
         let mut state = State::default();
         let mut next = Vec::new();
-        for page in pages {
+        for page in [0, 0, 1, 1, 2, 2].map(|i| pages[i]) {
             let frame = Frame {
                 cmd: 0x4028,
                 seq: 1,
@@ -510,7 +668,7 @@ mod tests {
             state.apply(&frame);
             next.extend(Request::after(&frame).map(|r| r.payload));
         }
-        assert_eq!(next, [[1], [2]]);
+        assert_eq!(next, [[1], [1], [2], [2]]);
         assert_eq!(
             state
                 .dual_devices

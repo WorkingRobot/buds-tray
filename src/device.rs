@@ -5,21 +5,20 @@ use anyhow::{Context, Result, bail};
 use bluer::rfcomm::{Profile, ProfileHandle, Role, Stream};
 use bluer::{Adapter, Device, DeviceEvent, DeviceProperty, Session, Uuid};
 use futures_util::StreamExt;
-use ksni::Handle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, interval_at, sleep, sleep_until, timeout};
 
+use crate::core::{Core, Hub};
 use crate::model;
 use crate::protocol::{Decoder, Request, encode, queries};
-use crate::tray::BudsTray;
 
 const NTAPP: Uuid = Uuid::from_u128(0xaeac4a03_dff5_498f_843a_34487cf133eb);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 const REFRESH: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(3);
 
-pub async fn run(tray: Handle<BudsTray>, mut requests: UnboundedReceiver<Request>) -> Result<()> {
+pub async fn run(hub: &Hub, mut requests: UnboundedReceiver<Request>) -> Result<()> {
     let session = Session::new().await?;
     let adapter = session.default_adapter().await?;
     let mut ntapp = session
@@ -34,10 +33,10 @@ pub async fn run(tray: Handle<BudsTray>, mut requests: UnboundedReceiver<Request
         .await?;
     loop {
         if let Some(device) = find_buds(&adapter).await {
-            if let Err(e) = session_with(&device, &mut ntapp, &tray, &mut requests).await {
+            if let Err(e) = session_with(&device, &mut ntapp, hub, &mut requests).await {
                 eprintln!("{}: {e:#}", device.address());
             }
-            tray.update(BudsTray::disconnected).await;
+            hub.update(Core::disconnected);
         }
         sleep(RETRY).await;
     }
@@ -46,7 +45,7 @@ pub async fn run(tray: Handle<BudsTray>, mut requests: UnboundedReceiver<Request
 async fn session_with(
     device: &Device,
     ntapp: &mut ProfileHandle,
-    tray: &Handle<BudsTray>,
+    hub: &Hub,
     requests: &mut UnboundedReceiver<Request>,
 ) -> Result<()> {
     let stream = connect(device, ntapp).await?;
@@ -57,10 +56,10 @@ async fn session_with(
         model.map_or("unknown model", |m| m.name)
     );
     let address = device.address().to_string();
-    tray.update(|t| t.connected(address, name, model)).await;
+    hub.update(|c| c.connected(address, name, model));
     while requests.try_recv().is_ok() {}
     tokio::select! {
-        result = serve(stream, tray, requests) => result,
+        result = serve(stream, hub, requests) => result,
         result = disconnected(device) => result,
     }
 }
@@ -116,7 +115,7 @@ async fn connect(device: &Device, profile: &mut ProfileHandle) -> Result<Stream>
 
 async fn serve(
     mut stream: Stream,
-    tray: &Handle<BudsTray>,
+    hub: &Hub,
     requests: &mut UnboundedReceiver<Request>,
 ) -> Result<()> {
     let mut queue: VecDeque<Request> = queries().collect();
@@ -151,7 +150,7 @@ async fn serve(
                     in_flight = None;
                 }
                 queue.extend(frames.iter().filter_map(Request::after));
-                tray.update(move |t| frames.iter().for_each(|f| t.apply(f))).await;
+                hub.update(|c| frames.iter().for_each(|f| c.apply(f)));
             }
             Some(request) = requests.recv() => queue.push_back(request),
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => in_flight = None,
