@@ -20,11 +20,12 @@ Tested on CMF Buds 2 Plus, but all [supported](src/models.in) models *should* wo
 Nix, with home-manager:
 
 ```nix
-inputs.buds-tray.url = "git+https://git.collar.sh/asriel/buds-tray";
+inputs.buds-tray.url = "github:WorkingRobot/buds-tray";
 
 # home-manager config
 imports = [ inputs.buds-tray.homeManagerModules.default ];
 services.buds-tray.enable = true;
+# services.buds-tray.noTray = false; # also show the tray icon (default: plasmoid only)
 ```
 
 Elsewhere: `cargo install --path .` (needs `pkg-config` and dbus headers), then
