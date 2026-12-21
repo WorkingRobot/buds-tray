@@ -4,8 +4,12 @@ System tray icon + KDE Plasmoid for Nothing and CMF earbuds on Linux. It talks t
 
 ## Screenshots
 
-![Home](images/home.png) ![Devices](images/devices.png)
-![Gestures](images/gestures.png) ![Settings](images/settings.png)
+<p>
+  <img src="images/home.png" alt="Home" width="300">
+  <img src="images/devices.png" alt="Devices" width="300">
+  <img src="images/gestures.png" alt="Gestures" width="300">
+  <img src="images/settings.png" alt="Settings" width="300">
+</p>
 
 ## Support
 
