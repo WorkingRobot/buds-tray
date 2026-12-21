@@ -5,8 +5,7 @@ use std::sync::Arc;
 use zbus::fdo;
 use zbus::names::InterfaceName;
 use zbus::object_server::Interface;
-use zbus::zvariant::Value;
-use zbus::{connection, interface};
+use zbus::{Variant, connection, interface};
 
 use crate::core::{Hub, TOGGLES, gesture_label, op_label};
 use crate::protocol::{Fit, Gesture, LEFT, Level, RIGHT, Request, State};
@@ -74,7 +73,9 @@ impl Service {
     #[zbus(property)]
     fn address(&self) -> String {
         let core = self.0.lock();
-        core.buds.as_ref().map_or(String::new(), |b| b.address.clone())
+        core.buds
+            .as_ref()
+            .map_or(String::new(), |b| b.address.clone())
     }
 
     #[zbus(property)]
@@ -404,9 +405,9 @@ impl Service {
 
 pub async fn serve(hub: Arc<Hub>) -> zbus::Result<()> {
     let mut changed = hub.subscribe();
-    let connection = connection::Builder::session()?
-        .name(NAME)?
-        .serve_at(PATH, Service(hub))?
+    let connection = connection::Builder::session()
+        .name(NAME)
+        .serve_at(PATH, Service(hub))
         .build()
         .await?;
     let iface = connection
@@ -424,7 +425,7 @@ pub async fn serve(hub: Arc<Hub>) -> zbus::Result<()> {
         let diff: HashMap<_, _> = all
             .iter()
             .filter(|(k, v)| last.get(*k) != Some(*v))
-            .map(|(k, v)| (k.as_str(), Value::from(v.clone())))
+            .map(|(k, v)| (k.as_str(), Variant::from(v.clone())))
             .collect();
         if !diff.is_empty() {
             fdo::Properties::properties_changed(

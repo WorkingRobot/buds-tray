@@ -7,9 +7,18 @@ license = "MIT"
 repository = "https://git.collar.sh/asriel/buds-tray"
 
 [dependencies]
-anyhow = "1.0.105"
-bluer = { version = "0.17.4", features = ["bluetoothd", "rfcomm"] }
-futures-util = "0.3.34"
-ksni = "0.3.9"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
-zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+anyhow = "1"
+bluer = { version = "0.17", features = ["bluetoothd", "rfcomm"] }
+futures-util = "0.3"
+ksni = "0.3"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "io-util",
+] }
+zbus = { version = "6", default-features = false, features = [
+    "tokio",
+    "service",
+] }

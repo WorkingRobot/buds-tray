@@ -324,7 +324,10 @@ impl State {
             cmd::GET_STATUS | cmd::EVT_STATUS => {
                 self.status = [None; 3];
                 let entries: Vec<_> = pairs(p).filter(|&(id, _)| id != 0).collect();
-                let buds: Vec<_> = entries.iter().filter(|&&(id, _)| id == LEFT || id == RIGHT).collect();
+                let buds: Vec<_> = entries
+                    .iter()
+                    .filter(|&&(id, _)| id == LEFT || id == RIGHT)
+                    .collect();
                 for &(id, flags) in &entries {
                     self.set_status(id, flags);
                 }
@@ -526,7 +529,9 @@ impl Request {
                 Some(Self::set(cmd::GET_DUAL_DEVICES, [page + 1]))
             }
             // Status events miss buds going back in, but an ANC or battery event follows each change.
-            (cmd::EVT_BATTERY | cmd::EVT_STATUS | cmd::EVT_ANC, _) => Some(Self::query(cmd::GET_STATUS)),
+            (cmd::EVT_BATTERY | cmd::EVT_STATUS | cmd::EVT_ANC, _) => {
+                Some(Self::query(cmd::GET_STATUS))
+            }
             // The case level only arrives while a bud is docked, so catch it on every status change.
             (cmd::GET_STATUS, _) => Some(Self::query(cmd::GET_BATTERY)),
             (cmd::EVT_DUAL_CONNECT | cmd::EVT_DUAL_SWITCH, _) => {
